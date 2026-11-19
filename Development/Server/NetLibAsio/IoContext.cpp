@@ -24,7 +24,7 @@ public:
     void armTimer()
     {
         // 등록된 작업 중 가장 빠른 시간 얻기
-        const auto deliverAt = scheduledTasks.begin()->first;
+        const std::chrono::steady_clock::time_point deliverAt = scheduledTasks.begin()->first;
 
         // 타이머를 가장 빠른 시간에 맞춘다.
         timer.expires_at(deliverAt);
@@ -104,7 +104,7 @@ bool IoContext::Initialize(const IoContextConfig& config)
         // 스레드 수 설정
         m_impl = std::make_unique<Impl>(config.numConcurrentThread);
 
-        const auto cores = static_cast<int32>(std::thread::hardware_concurrency());
+        const int32 cores = static_cast<int32>(std::thread::hardware_concurrency());
         int32 numWorkers = config.numWorkerThread;
         if (numWorkers == 0)
             numWorkers = cores > 0 ? cores * 2 : 4;
@@ -123,7 +123,7 @@ bool IoContext::Initialize(const IoContextConfig& config)
         if (m_impl)
         {
             m_impl->work.reset();
-            for (auto& worker : m_impl->workers)
+            for (std::thread& worker : m_impl->workers)
                 worker.join();
             m_impl.reset();
         }
@@ -175,15 +175,15 @@ void IoContext::Shutdown()
 
     // 종료 시 수행할 작업 수행.
     // shutdown 콜백이 컨텍스트 API를 호출할 수 있으므로 m_mutex 밖에서 실행한다.
-    for (const auto& endpoint : shutdownCallbacks)
+    for (const std::weak_ptr<std::function<void()>>& wpShutdown : shutdownCallbacks)
     {
-        if (auto spShutdown = endpoint.lock())
+        if (std::shared_ptr<std::function<void()>> spShutdown = wpShutdown.lock())
             (*spShutdown)();
     }
 
     // work guard를 해제한다. 그러면 context.run()은 남은 I/O 취소 완료통지와 post된 작업들을 처리한 뒤 리턴한다.
     impl->work.reset();
-    for (auto& worker : impl->workers)
+    for (std::thread& worker : impl->workers)
         worker.join();
 
     {
@@ -202,7 +202,7 @@ bool IoContext::registerShutdownCallback(const std::shared_ptr<std::function<voi
     if (!IsRunning())
         return false;
 
-    auto& shutdownCallbacks = m_impl->shutdownCallbacks;
+    std::vector<std::weak_ptr<std::function<void()>>>& shutdownCallbacks = m_impl->shutdownCallbacks;
 
     // 작업의 소유자가 제거되었다면 작업도 제거한다.
     std::erase_if(shutdownCallbacks, [](const auto& shutdownCallback) 
@@ -234,7 +234,7 @@ void IoContext::ScheduleAt(std::chrono::steady_clock::time_point deliverAt, std:
     if (!IsRunning() || !fn)
         return;
 
-    auto& impl = *m_impl;
+    Impl& impl = *m_impl;
 
     std::lock_guard delayLock(impl.timerMutex);
 

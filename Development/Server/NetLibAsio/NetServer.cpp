@@ -21,7 +21,7 @@ struct NetServer::State : std::enable_shared_from_this<State>
                 return;
             if (!error)
                 self->registerSession(std::move(socket));
-            else if (auto* handler = self->spHandler->load())
+            else if (INetEventHandler* handler = self->spHandler->load())
                 handler->OnLog(LogLevel::Error, nullptr, "Accept failed: " + error.message());
 
             // 사용자 콜백에서 리스너를 중지하거나 재시작할 수 있으므로 다시 확인한다.
@@ -33,18 +33,18 @@ struct NetServer::State : std::enable_shared_from_this<State>
     void registerSession(Tcp::socket socket)
     {
         ErrorCode error;
-        const auto remote = socket.remote_endpoint(error);
+        const Tcp::endpoint remote = socket.remote_endpoint(error);
         if (error)
             return;
         Session::SetSocketOptions(socket, config.bUseNagle);
 
         const int64 sessionId = nextSessionId++;
-        auto spSession = std::make_shared<Session>(
+        SessionPtr spSession = std::make_shared<Session>(
             pIoContext->getContext(), pIoContext->GetPacketPool(), pIoContext->GetConfig().maxPacketSize,
             sessionId, std::move(socket), remote, config.recvBufSize, config.recvPacketReserveSize,
             spHandler, [weak = weak_from_this()](int64 id)
             {
-                if (auto self = weak.lock())
+                if (std::shared_ptr<State> self = weak.lock())
                 {
                     std::lock_guard lock(self->sessionMutex);
                     self->sessions.erase(id);
@@ -75,7 +75,7 @@ struct NetServer::State : std::enable_shared_from_this<State>
             for (const auto& [id, spSession] : sessions)
                 activeSessions.push_back(spSession);
         }
-        for (const auto& spSession : activeSessions)
+        for (const SessionPtr& spSession : activeSessions)
             spSession->Close();
         // 세션 종료 콜백에 기존 핸들러를 사용한 뒤 슬롯을 비운다.
         spHandler->store(nullptr);
@@ -106,7 +106,7 @@ NetServer::~NetServer()
 
 bool NetServer::Initialize(const NetServerConfig& config)
 {
-    auto& state = *m_state;
+    State& state = *m_state;
     std::lock_guard lock(state.acceptMutex);
     if (!state.pIoContext || !state.pIoContext->IsRunning() ||
         state.bShutdown || state.acceptor || config.recvBufSize <= static_cast<int32>(sizeof(PacketHeader)))
@@ -116,12 +116,12 @@ bool NetServer::Initialize(const NetServerConfig& config)
         return false;
 
     // 종료 목록에 등록하면 IoContext는 acceptMutex를 얻어 리스너를 닫을 때까지 내부 상태를 유지한다.
-    auto spShutdown = state.spShutdown;
+    std::shared_ptr<std::function<void()>> spShutdown = state.spShutdown;
     if (!spShutdown)
     {
         spShutdown = std::make_shared<std::function<void()>>([weak = state.weak_from_this()]()
         {
-            if (auto self = weak.lock())
+            if (std::shared_ptr<State> self = weak.lock())
                 self->shutdown();
         });
         if (!state.pIoContext->registerShutdownCallback(spShutdown))
@@ -137,19 +137,19 @@ bool NetServer::Initialize(const NetServerConfig& config)
 
 bool NetServer::StartAccept()
 {
-    auto& state = *m_state;
+    State& state = *m_state;
     std::lock_guard lock(state.acceptMutex);
     if (state.bShutdown || state.acceptor || !state.spShutdown || !state.pIoContext->IsRunning())
         return false;
 
     ErrorCode error;
-    const auto address = state.config.ip.empty()
+    const asio::ip::address_v4 address = state.config.ip.empty()
         ? asio::ip::address_v4::any()
         : asio::ip::make_address_v4(state.config.ip, error);
     if (error)
         return false;
 
-    auto acceptor = std::make_unique<Tcp::acceptor>(state.pIoContext->getContext());
+    std::unique_ptr<Tcp::acceptor> acceptor = std::make_unique<Tcp::acceptor>(state.pIoContext->getContext());
     acceptor->open(Tcp::v4(), error);
     if (!error)
         acceptor->bind(Tcp::endpoint(address, state.config.port), error);
@@ -172,7 +172,7 @@ void NetServer::StopAccept()
 
 void NetServer::Shutdown()
 {
-    auto spState = m_state;
+    std::shared_ptr<State> spState = m_state;
     spState->shutdown();
 }
 

@@ -29,11 +29,11 @@ struct NetClient::State : std::enable_shared_from_this<State>
 
             NetLibStats::Inc(StatCounter::ConnectCompleted);
             // 성공하면 접속용 소켓의 소유권을 Session으로 넘긴다.
-            auto socket = std::move(self->connectingSocket);
+            std::unique_ptr<Tcp::socket> socket = std::move(self->connectingSocket);
             if (error)
             {
                 NetLibStats::Inc(StatCounter::ConnectFailed);
-                if (auto* handler = self->spHandler->load())
+                if (INetEventHandler* handler = self->spHandler->load())
                     handler->OnLog(LogLevel::Info, nullptr, "Connect failed: " + error.message());
                 if (generation == self->generation)
                     self->scheduleReconnect();
@@ -47,12 +47,12 @@ struct NetClient::State : std::enable_shared_from_this<State>
     void startSession(Tcp::socket socket)
     {
         Session::SetSocketOptions(socket, config.bUseNagle);
-        auto spSession = std::make_shared<Session>(
+        SessionPtr spSession = std::make_shared<Session>(
             pIoContext->getContext(), pIoContext->GetPacketPool(), pIoContext->GetConfig().maxPacketSize,
             nextSessionId++, std::move(socket), remote, config.recvBufSize, 0,
             spHandler, [weak = weak_from_this(), generation = generation](int64 id)
             {
-                if (auto self = weak.lock())
+                if (std::shared_ptr<State> self = weak.lock())
                 {
                     std::lock_guard lock(self->mutex);
                     // Session::Close()가 사용자 OnDisconnect를 호출한 뒤에 이 세션을 제거한다.
@@ -104,7 +104,7 @@ struct NetClient::State : std::enable_shared_from_this<State>
                 activeSessions.push_back(spSession);
         }
         // Close()가 세션 락을 잡고 정리 콜백에서 State 락을 다시 잡으므로 여기서는 State 락을 푼다.
-        for (const auto& spSession : activeSessions)
+        for (const SessionPtr& spSession : activeSessions)
             spSession->Close();
         // OnDisconnect가 기존 핸들러에 전달된 뒤 슬롯을 비운다.
         spHandler->store(nullptr);
@@ -145,7 +145,7 @@ NetClient::~NetClient()
 
 bool NetClient::Initialize(const NetClientConfig& config)
 {
-    auto& state = *m_state;
+    State& state = *m_state;
     std::lock_guard lock(state.mutex);
     if (!state.pIoContext || !state.pIoContext->IsRunning() ||
         state.bShutdown || config.recvBufSize <= static_cast<int32>(sizeof(PacketHeader)))
@@ -153,9 +153,9 @@ bool NetClient::Initialize(const NetClientConfig& config)
 
     if (!state.spShutdown)
     {
-        auto spShutdown = std::make_shared<std::function<void()>>([weak = state.weak_from_this()]()
+        std::shared_ptr<std::function<void()>> spShutdown = std::make_shared<std::function<void()>>([weak = state.weak_from_this()]()
         {
-            if (auto self = weak.lock())
+            if (std::shared_ptr<State> self = weak.lock())
                 self->shutdown();
         });
         if (!state.pIoContext->registerShutdownCallback(spShutdown))
@@ -168,7 +168,7 @@ bool NetClient::Initialize(const NetClientConfig& config)
 
 void NetClient::Shutdown()
 {
-    auto spState = m_state;
+    std::shared_ptr<State> spState = m_state;
     spState->shutdown();
 }
 
@@ -181,9 +181,9 @@ void NetClient::SetEventHandler(INetEventHandler* handler)
 
 bool NetClient::Connect(const std::string& ip, uint16 port)
 {
-    auto spState = m_state;
+    std::shared_ptr<State> spState = m_state;
     ErrorCode error;
-    const auto address = asio::ip::make_address_v4(ip, error);
+    const asio::ip::address_v4 address = asio::ip::make_address_v4(ip, error);
     if (error)
         return false;
 
@@ -209,7 +209,7 @@ bool NetClient::Connect(const std::string& ip, uint16 port)
 
 void NetClient::Disconnect()
 {
-    auto spState = m_state;
+    std::shared_ptr<State> spState = m_state;
     SessionPtr spSession;
     {
         std::lock_guard lock(spState->mutex);
@@ -229,7 +229,7 @@ std::shared_ptr<ISession> NetClient::GetSession()
 
 bool NetClient::IsConnected()
 {
-    auto spSession = GetSession();
+    std::shared_ptr<ISession> spSession = GetSession();
     return spSession && spSession->IsConnected();
 }
 

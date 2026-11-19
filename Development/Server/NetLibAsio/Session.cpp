@@ -14,7 +14,7 @@ namespace
 
 constexpr size_t SEND_BUFFER_MAX_SIZE = 50;
 // 워커가 마지막 송신 요청을 가져간 시점부터 기다리는 시간이다.
-constexpr auto DISCONNECT_SEND_TIMEOUT = std::chrono::seconds(5);
+constexpr std::chrono::seconds DISCONNECT_SEND_TIMEOUT = std::chrono::seconds(5);
 
 bool isKnownError(const ErrorCode& error)
 {
@@ -66,7 +66,7 @@ void Session::Start(bool bAccept)
     NetLibStats::Add(StatGauge::ActiveSessions, 1);
 
     // 수락 여부를 먼저 결정한 뒤 연결을 통지하고, 그 다음에 첫 수신을 등록한다.
-    auto* handler = m_spHandler->load();
+    INetEventHandler* handler = m_spHandler->load();
     if (bAccept && handler && !handler->OnAccept(shared_from_this()))
     {
         Close();
@@ -108,7 +108,7 @@ void Session::queueSend(const PacketPtr& spPacket, bool bDisconnectAfterSend)
 
     // 패킷 지연 테스트용. Send() 호출 시점의 설정으로 전달 예정 시각을 계산한다.
     const int32 delayMs = m_sendDelayMs.load();
-    const auto deliverAt = delayMs > 0
+    const std::chrono::steady_clock::time_point deliverAt = delayMs > 0
         ? std::chrono::steady_clock::now() + std::chrono::milliseconds(delayMs)
         : std::chrono::steady_clock::time_point{};
     m_pendingSends.emplace_back(deliverAt, spPacket);
@@ -145,7 +145,7 @@ void Session::queueSend(const PacketPtr& spPacket, bool bDisconnectAfterSend)
                     self->Close();
             });
         }
-        for (auto& packet : pending)
+        for (DelayedPacket& packet : pending)
         {
             // 패킷 지연 테스트용. 이미 지연 큐에서 기다리는 패킷이 있으면 그 뒤에 붙인다.
             if (packet.first > std::chrono::steady_clock::now() ||
@@ -191,7 +191,7 @@ void Session::Close()
     // 패킷 지연 테스트용 타이머를 취소하고 아직 전달하지 않은 패킷을 해제한다.
     m_delayedRecvs.reset();
     m_delayedSends.reset();
-    for (const auto& spPacket : m_sendQueue)
+    for (const PacketPtr& spPacket : m_sendQueue)
         NetLibStats::Add(StatGauge::SendQueueBytes, -spPacket->GetTotalSize());
     NetLibStats::Add(StatGauge::SendQueuePackets, -static_cast<int64>(m_sendQueue.size()));
     m_sendQueue.clear();
@@ -200,7 +200,7 @@ void Session::Close()
     // OnConnect 단계에 진입했던 세션에만 OnDisconnect를 통지한다.
     if (m_bAnnounced)
     {
-        if (auto* handler = m_spHandler->load())
+        if (INetEventHandler* handler = m_spHandler->load())
             handler->OnDisconnect(shared_from_this());
     }
     m_onDisconnect(m_sessionId);
@@ -282,7 +282,7 @@ void Session::parseReceivedPackets()
         {
             if (!m_delayedRecvs)
                 m_delayedRecvs = std::make_unique<DelayQueue>(*m_pContext);
-            const auto deliverAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(delayMs);
+            const std::chrono::steady_clock::time_point deliverAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(delayMs);
             queueDelayedPacket(*m_delayedRecvs, { deliverAt, spPacket }, false);
         }
         else
@@ -319,7 +319,7 @@ void Session::startSend()
 
     while (!m_sendQueue.empty() && m_sendingPackets.size() < SEND_BUFFER_MAX_SIZE)
     {
-        auto spPacket = std::move(m_sendQueue.front());
+        PacketPtr spPacket = std::move(m_sendQueue.front());
         m_sendQueue.pop_front();
         const int64 bytes = spPacket->GetTotalSize();
         NetLibStats::Add(StatGauge::SendQueuePackets, -1);
@@ -338,7 +338,7 @@ void Session::postSend()
     m_sendBuffers.reserve(m_sendingPackets.size());
     size_t skip = m_sendOffset;
     size_t remaining = 0;
-    for (const auto& spPacket : m_sendingPackets)
+    for (const PacketPtr& spPacket : m_sendingPackets)
     {
         const size_t size = spPacket->GetTotalSize();
         if (skip >= size)
@@ -352,7 +352,7 @@ void Session::postSend()
     }
 
     NetLibStats::Inc(StatCounter::SendPosted);
-    const auto bufferSequence = std::span<const asio::const_buffer>{ m_sendBuffers };
+    const std::span<const asio::const_buffer> bufferSequence{ m_sendBuffers };
     m_socket->async_write_some(bufferSequence, [self = shared_from_this(), remaining](const ErrorCode& error, size_t bytesTransferred)
     {
         std::lock_guard lock(self->m_sessionMutex);
@@ -375,7 +375,7 @@ void Session::postSend()
         // 전송 바이트는 write 완료마다 집계하고, 패킷 수와 완료 이벤트는 배치 단위로 처리한다.
         NetLibStats::Inc(StatCounter::SendPackets, self->m_sendingPackets.size());
         self->clearSendingPackets();
-        if (auto* handler = self->m_spHandler->load())
+        if (INetEventHandler* handler = self->m_spHandler->load())
             handler->OnSendComplete(self);
         self->startSend();
     });
@@ -383,7 +383,7 @@ void Session::postSend()
 
 void Session::clearSendingPackets()
 {
-    for (const auto& spPacket : m_sendingPackets)
+    for (const PacketPtr& spPacket : m_sendingPackets)
         NetLibStats::Add(StatGauge::SendInFlightBytes, -spPacket->GetTotalSize());
     NetLibStats::Add(StatGauge::SendInFlightPackets, -static_cast<int64>(m_sendingPackets.size()));
     m_sendBuffers.clear();
@@ -417,7 +417,7 @@ void Session::armDelayTimer(DelayQueue& queue, bool bSend)
     queue.timer.async_wait([self = shared_from_this(), bSend](const ErrorCode& error)
     {
         std::lock_guard lock(self->m_sessionMutex);
-        auto& queue = bSend ? self->m_delayedSends : self->m_delayedRecvs;
+        std::unique_ptr<DelayQueue>& queue = bSend ? self->m_delayedSends : self->m_delayedRecvs;
         if (error || !self->IsConnected())
             return;
 
@@ -426,7 +426,7 @@ void Session::armDelayTimer(DelayQueue& queue, bool bSend)
         while (self->IsConnected() && !queue->packets.empty() &&
                queue->packets.front().first <= std::chrono::steady_clock::now())
         {
-            auto spPacket = std::move(queue->packets.front().second);
+            PacketPtr spPacket = std::move(queue->packets.front().second);
             queue->packets.pop_front();
             if (bSend)
                 self->enqueueSend(spPacket);
@@ -446,7 +446,7 @@ void Session::armDelayTimer(DelayQueue& queue, bool bSend)
 
 void Session::deliverPacket(const PacketPtr& spPacket)
 {
-    if (auto* handler = m_spHandler->load())
+    if (INetEventHandler* handler = m_spHandler->load())
         handler->OnRecv(shared_from_this(), spPacket);
 }
 
@@ -475,7 +475,7 @@ void Session::closeOnError(const ErrorCode& error, bool bSend)
 
 void Session::logError(const std::string& message)
 {
-    if (auto* handler = m_spHandler->load())
+    if (INetEventHandler* handler = m_spHandler->load())
         handler->OnLog(LogLevel::Error, shared_from_this(), message);
 }
 
