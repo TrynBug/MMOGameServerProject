@@ -115,14 +115,8 @@ void Session::queueSend(const PacketPtr& spPacket, bool bDisconnectAfterSend)
 
     m_bDisconnectAfterSend = bDisconnectAfterSend;
 
-    // 패킷 지연 테스트용. 지연된 패킷의 전달 예정 시간을 계산한다. 패킷 지연 테스트 아니면 delayMs 값은 0임.
-    const int32 delayMs = m_sendDelayMs.load();
-    const std::chrono::steady_clock::time_point deliverAt = delayMs > 0
-        ? std::chrono::steady_clock::now() + std::chrono::milliseconds(delayMs)
-        : std::chrono::steady_clock::time_point{};
-
     // send큐에 패킷 입력
-    m_pendingSends.emplace_back(deliverAt, spPacket);
+    m_pendingSends.push_back(spPacket);
 
     // send큐가 비어 있다가 첫 패킷이 입력된 때만 send 작업을 등록한다.
     if (m_pendingSends.size() != 1)
@@ -160,22 +154,29 @@ void Session::queueSend(const PacketPtr& spPacket, bool bDisconnectAfterSend)
             }
         }
 
-        const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-        for (DelayedPacket& packet : self->m_processingSends)
+        // 패킷 지연 테스트 중인지 여부
+        const int32 delayMs = self->m_sendDelayMs.load();
+        const bool bDelaySend = delayMs > 0 || (self->m_delayedSends && !self->m_delayedSends->packets.empty());
+
+        for (PacketPtr& spPacket : self->m_processingSends)
         {
-            if (packet.first > now ||
-                (self->m_delayedSends && !self->m_delayedSends->packets.empty()))
+            if (bDelaySend)
             {
-                // 패킷 지연 테스트용. 지연 테스트 중일때는 이미 지연 큐에서 기다리는 패킷이 있으면 그 뒤에 붙인다.
+                // 패킷 지연 테스트용. 지연된 패킷이 send되어야 할 시간을 계산한다.
+                const std::chrono::steady_clock::time_point deliverAt = delayMs > 0
+                    ? std::chrono::steady_clock::now() + std::chrono::milliseconds(delayMs)
+                    : std::chrono::steady_clock::time_point{};
+
                 if (!self->m_delayedSends)
                     self->m_delayedSends = std::make_unique<DelayQueue>(*self->m_pIoContext);
 
-                self->queueDelayedPacket(*self->m_delayedSends, std::move(packet), true);
+                // 지연 테스트 중일때는 이미 지연 큐에서 기다리는 패킷이 있으면 그 뒤에 붙인다.
+                self->queueDelayedPacket(*self->m_delayedSends, { deliverAt, std::move(spPacket) }, true);
             }
             else
             {
                 // send할 패킷 큐에 패킷 입력
-                self->enqueueSend(packet.second);
+                self->enqueueSend(spPacket);
             }
         }
 
@@ -300,6 +301,7 @@ void Session::postRecv()
 void Session::parseReceivedPackets()
 {
     // 링버퍼에서 완전히 수신된 패킷만 꺼내서 처리한다.
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
     while (IsConnected() && m_recvBuf.GetUseSize() >= static_cast<int32>(sizeof(PacketHeader)))
     {
         PacketHeader header;
@@ -340,7 +342,7 @@ void Session::parseReceivedPackets()
             if (!m_delayedRecvs)
                 m_delayedRecvs = std::make_unique<DelayQueue>(*m_pIoContext);
 
-            const std::chrono::steady_clock::time_point deliverAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(delayMs);
+            const std::chrono::steady_clock::time_point deliverAt = now + std::chrono::milliseconds(delayMs);
             queueDelayedPacket(*m_delayedRecvs, { deliverAt, spPacket }, false);
         }
         else
@@ -402,7 +404,8 @@ void Session::startSend()
         m_sendQueue.clear();
         m_sendQueueIndex = 0;
     }
-    else if (m_sendQueueIndex >= m_sendQueue.size() - m_sendQueueIndex)
+    else if (m_sendQueue.size() > (MAX_SEND_BATCH_PACKETS * 3)
+        && m_sendQueueIndex >= m_sendQueue.size() - m_sendQueueIndex)
     {
         // 소비한 패킷수가 size의 절반 이상이면 남은 패킷을 앞으로 옮겨 size가 계속 늘어나는 것을 막는다.
         m_sendQueue.erase(m_sendQueue.begin(),
@@ -492,54 +495,64 @@ void Session::clearSendingPackets()
     m_sendOffset = 0;
 }
 
-// 패킷 지연 테스트용 설정. 이미 예약된 패킷은 기존 전달 순서를 유지한다.
+// 패킷 지연 테스트용 설정
 void Session::SetSimulatedDelay(int32 recvMs, int32 sendMs)
 {
     m_recvDelayMs.store(std::max(0, recvMs));
     m_sendDelayMs.store(std::max(0, sendMs));
 }
 
-// 패킷 지연 테스트용 큐에 패킷을 추가한다. 세션 락을 잡은 상태에서 호출한다.
+// 패킷 지연 테스트용 큐에 패킷을 추가한다. m_sessionMutex를 획득한 상태에서 호출해야 한다.
 void Session::queueDelayedPacket(DelayQueue& queue, DelayedPacket packet, bool bSend)
 {
     const bool bEmpty = queue.packets.empty();
-    // 지연을 줄여도 새 패킷의 전달 시각을 앞 패킷보다 이르게 잡지 않는다.
+
+    // 지연 시간값을 중간에 줄여도 새 패킷의 전달 시각을 앞 패킷보다 빠르게 잡지 않는다.
     if (!bEmpty)
         packet.first = std::max(packet.first, queue.packets.back().first);
+
     queue.packets.push_back(std::move(packet));
     if (bEmpty)
         armDelayTimer(queue, bSend);
 }
 
-// 패킷 지연 테스트용. 방향별 타이머 하나로 큐 맨 앞의 전달 시각을 기다린다.
+// 패킷 지연 테스트용
 void Session::armDelayTimer(DelayQueue& queue, bool bSend)
 {
+    // 지연 시간까지 기다림
     queue.timer.expires_at(queue.packets.front().first);
     queue.timer.async_wait([self = shared_from_this(), bSend](const ErrorCode& error)
     {
         std::lock_guard lock(self->m_sessionMutex);
+
         std::unique_ptr<DelayQueue>& queue = bSend ? self->m_delayedSends : self->m_delayedRecvs;
         if (error || !self->IsConnected())
             return;
 
         // 워커가 깨어날 때 이미 전달 시각이 지난 패킷은 한 번에 순서대로 처리한다.
-        // 송신 패킷은 소켓 쓰기 대기열에 넣고, 수신 패킷은 OnRecv에 전달한다.
-        while (self->IsConnected() && !queue->packets.empty() &&
-               queue->packets.front().first <= std::chrono::steady_clock::now())
+        // 송신 패킷은 소켓 send 대기열에 넣고, 수신 패킷은 OnRecv에 전달한다.
+        const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+        while (self->IsConnected() && 
+               !queue->packets.empty() &&
+               queue->packets.front().first <= now)
         {
             PacketPtr spPacket = std::move(queue->packets.front().second);
+
             queue->packets.pop_front();
             if (bSend)
                 self->enqueueSend(spPacket);
             else
                 self->deliverPacket(spPacket);
         }
+
         if (!self->IsConnected())
             return;
-        // 아직 전달할 시간이 되지 않은 패킷은 다음 만료 시각에 이어서 처리한다.
+
+        // 아직 전달할 시간이 되지 않은 패킷은 다음번에 처리한다.
         if (!queue->packets.empty())
             self->armDelayTimer(*queue, bSend);
-        // 마지막 송신이 끝나면 startSend()가 지연 큐까지 해제할 수 있으므로 끝에서 호출한다.
+
+        // send 다시 시작
         if (bSend)
             self->startSend();
     });

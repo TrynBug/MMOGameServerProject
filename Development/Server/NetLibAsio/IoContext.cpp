@@ -39,7 +39,8 @@ public:
             std::unique_lock lock(timerMutex);
 
             // 등록된 작업이 있는지 체크한다. 있다면 시작시간에 도달했는지 확인한다.
-            while (!scheduledTasks.empty() && scheduledTasks.begin()->first <= std::chrono::steady_clock::now())
+            const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+            while (!scheduledTasks.empty() && scheduledTasks.begin()->first <= now)
             {
                 // 가장 첫 작업을 하나 꺼낸다.
                 auto item = scheduledTasks.extract(scheduledTasks.begin());

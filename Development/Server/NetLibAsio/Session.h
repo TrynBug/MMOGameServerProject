@@ -106,13 +106,13 @@ private:
 
 
     std::mutex m_postMutex;                   // send 큐 보호. 락 순서: m_sessionMutex -> m_postMutex
-    std::vector<DelayedPacket> m_pendingSends; // send 큐
+    std::vector<PacketPtr> m_pendingSends;    // send 큐
     bool m_bDisconnectAfterSend = false;      // 마지막 send 요청을 받은 뒤 추가 send 요청을 차단한다.
 
 
     std::recursive_mutex m_sessionMutex;    // 세션 상태보호, I/O 완료 콜백 직렬화. 락 순서: m_sessionMutex -> m_postMutex
 
-    std::vector<DelayedPacket> m_processingSends;   // send 큐 swap용 send큐
+    std::vector<PacketPtr> m_processingSends;       // send 큐 swap용 큐
     std::unique_ptr<Tcp::socket> m_socket;          // 소켓
     RingBuffer m_recvBuf;                           // recv 버퍼
     std::vector<PacketPtr> m_sendQueue;             // send할 패킷큐. 워커가 m_sendQueueIndex 위치 패킷부터 소비한다.
