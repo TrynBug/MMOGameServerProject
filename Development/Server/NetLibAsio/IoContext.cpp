@@ -68,7 +68,7 @@ public:
     }
 
 public:
-    asio::io_context context; // 소켓 I/O, 타이머, post된 작업이 워커스레드에서 실행되도록 관리하는 객체
+    asio::io_context context;
     asio::executor_work_guard<asio::io_context::executor_type> work{ asio::make_work_guard(context) }; // 워커스레드가 처리할 작업이 없어도 context.run()이 리턴되지 않도록 해준다.
 
     std::vector<std::thread> workers;       // 워커스레드. context.run()을 실행한다.

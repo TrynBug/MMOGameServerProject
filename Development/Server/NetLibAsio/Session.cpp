@@ -12,24 +12,24 @@ namespace netlib
 namespace
 {
 
-constexpr size_t SEND_BUFFER_MAX_SIZE = 50;
-// 워커가 마지막 송신 요청을 가져간 시점부터 기다리는 시간이다.
-constexpr std::chrono::seconds DISCONNECT_SEND_TIMEOUT = std::chrono::seconds(5);
+constexpr size_t MAX_SEND_BATCH_PACKETS = 64;
 
-bool isKnownError(const ErrorCode& error)
-{
-    return error == asio::error::connection_reset || error == asio::error::connection_aborted ||
-           error == asio::error::broken_pipe || error == asio::error::not_connected ||
-           error == asio::error::operation_aborted || error == asio::error::eof;
-}
+// 세션 종료 요청을 받았을 때 실제 close 까지 대기할 시간
+constexpr std::chrono::seconds DISCONNECT_SEND_TIMEOUT = std::chrono::seconds(5);
 
 } // namespace
 
-Session::Session(asio::io_context& context, PacketPool& packetPool, int32 maxPacketSize,
-                 int64 sessionId, Tcp::socket socket, const Tcp::endpoint& remote,
-                 int32 recvBufSize, int32 recvPacketReserveSize,
-                 std::shared_ptr<EventHandlerSlot> spHandler, std::function<void(int64)> onDisconnect)
-    : m_pContext(&context)
+Session::Session(asio::io_context& ioContext, 
+    PacketPool& packetPool, 
+    int32 maxPacketSize,
+    int64 sessionId, 
+    Tcp::socket socket, 
+    const Tcp::endpoint& remote,
+    int32 recvBufSize, 
+    int32 recvPacketReserveSize,
+    std::shared_ptr<std::atomic<INetEventHandler*>> spNetEventHandler, 
+    std::function<void(int64)> onDisconnect)
+    : m_pIoContext(&ioContext)
     , m_packetPool(packetPool)
     , m_maxPacketSize(maxPacketSize)
     , m_sessionId(sessionId)
@@ -37,7 +37,7 @@ Session::Session(asio::io_context& context, PacketPool& packetPool, int32 maxPac
     , m_port(remote.port())
     , m_recvPacketReserveSize(recvPacketReserveSize)
     , m_socket(std::make_unique<Tcp::socket>(std::move(socket)))
-    , m_spHandler(std::move(spHandler))
+    , m_spNetEventHandler(std::move(spNetEventHandler))
     , m_onDisconnect(std::move(onDisconnect))
 {
     m_recvBuf.Initialize(recvBufSize);
@@ -62,24 +62,31 @@ void Session::Start(bool bAccept)
     std::lock_guard lock(m_sessionMutex);
     if (!m_socket)
         return;
+
     m_bConnected.store(true);
+
     NetLibStats::Add(StatGauge::ActiveSessions, 1);
 
-    // 수락 여부를 먼저 결정한 뒤 연결을 통지하고, 그 다음에 첫 수신을 등록한다.
-    INetEventHandler* handler = m_spHandler->load();
+    // OnAccept 호출
+    INetEventHandler* handler = m_spNetEventHandler->load();
     if (bAccept && handler && !handler->OnAccept(shared_from_this()))
     {
         Close();
         return;
     }
+
     if (!IsConnected())
         return;
 
     if (bAccept)
         NetLibStats::Inc(StatCounter::AcceptCount);
+
+    // OnConnect 호출
     m_bAnnounced = true;
     if (handler)
         handler->OnConnect(shared_from_this());
+
+    // recv 시작
     postRecv();
 }
 
@@ -90,7 +97,6 @@ void Session::Send(const PacketPtr& spPacket)
 
 void Session::SendAndDisconnect(const PacketPtr& spPacket)
 {
-    // 직렬화 실패 등으로 보낼 패킷이 없으면 즉시 종료를 요청한다.
     if (spPacket)
         queueSend(spPacket, true);
     else
@@ -103,61 +109,77 @@ void Session::queueSend(const PacketPtr& spPacket, bool bDisconnectAfterSend)
         return;
 
     std::lock_guard lock(m_postMutex);
+
     if (!IsConnected() || m_bDisconnectAfterSend)
         return;
 
-    // 패킷 지연 테스트용. Send() 호출 시점의 설정으로 전달 예정 시각을 계산한다.
+    m_bDisconnectAfterSend = bDisconnectAfterSend;
+
+    // 패킷 지연 테스트용. 지연된 패킷의 전달 예정 시간을 계산한다. 패킷 지연 테스트 아니면 delayMs 값은 0임.
     const int32 delayMs = m_sendDelayMs.load();
     const std::chrono::steady_clock::time_point deliverAt = delayMs > 0
         ? std::chrono::steady_clock::now() + std::chrono::milliseconds(delayMs)
         : std::chrono::steady_clock::time_point{};
+
+    // send큐에 패킷 입력
     m_pendingSends.emplace_back(deliverAt, spPacket);
-    // 마지막 패킷 등록과 새 Send() 차단을 같은 락으로 묶는다.
-    // 기존 대기열을 비울 때까지 IsConnected()는 true로 유지한다.
-    m_bDisconnectAfterSend = bDisconnectAfterSend;
-    // 대기열이 비어 있다가 첫 패킷이 들어올 때만 워커 작업을 게시한다.
+
+    // send큐가 비어 있다가 첫 패킷이 입력된 때만 send 작업을 등록한다.
     if (m_pendingSends.size() != 1)
         return;
 
-    asio::post(*m_pContext, [self = shared_from_this()]()
+    // send 작업 등록
+    asio::post(*m_pIoContext, [self = shared_from_this()]()
     {
-        // 대기열을 비우기 전에 세션 락을 잡고, 가져온 패킷을 모두 분류할 때까지 유지한다.
-        // 새 작업이 게시돼도 다음 워커는 이 락을 기다리므로 앞선 패킷을 추월할 수 없다.
+        // send 작업 직렬화를 위해 세션 lock을 잡음
         std::lock_guard sessionLock(self->m_sessionMutex);
+
         std::deque<DelayedPacket> pending;
         bool bDisconnectAfterSend;
         {
+            // send큐에서 패킷 꺼내기
             std::lock_guard postLock(self->m_postMutex);
-            // 마지막 송신 플래그와 해당 패킷을 같은 시점에 인수한다.
             pending.swap(self->m_pendingSends);
             bDisconnectAfterSend = self->m_bDisconnectAfterSend;
         }
+
         if (!self->IsConnected())
             return;
-        if (bDisconnectAfterSend && !self->m_disconnectTimer)
+
+        if (bDisconnectAfterSend)
         {
-            // 이 작업이 마지막 패킷까지 인수했다. 상대가 읽지 않을 때는 제한 시간 뒤 닫는다.
-            self->m_disconnectTimer = std::make_unique<asio::steady_timer>(*self->m_pContext);
-            self->m_disconnectTimer->expires_after(DISCONNECT_SEND_TIMEOUT);
-            self->m_disconnectTimer->async_wait([self](const ErrorCode& error)
+            if (nullptr == self->m_disconnectTimer)
             {
-                if (!error)
-                    self->Close();
-            });
+                // bDisconnectAfterSend = true 이면 DISCONNECT_SEND_TIMEOUT초 뒤에 연결을 끊는다.
+                self->m_disconnectTimer = std::make_unique<asio::steady_timer>(*self->m_pIoContext);
+                self->m_disconnectTimer->expires_after(DISCONNECT_SEND_TIMEOUT);
+                self->m_disconnectTimer->async_wait([self](const ErrorCode& error)
+                    {
+                        if (!error)
+                            self->Close();
+                    });
+            }
         }
+
         for (DelayedPacket& packet : pending)
         {
-            // 패킷 지연 테스트용. 이미 지연 큐에서 기다리는 패킷이 있으면 그 뒤에 붙인다.
             if (packet.first > std::chrono::steady_clock::now() ||
                 (self->m_delayedSends && !self->m_delayedSends->packets.empty()))
             {
+                // 패킷 지연 테스트용. 지연 테스트 중일때는 이미 지연 큐에서 기다리는 패킷이 있으면 그 뒤에 붙인다.
                 if (!self->m_delayedSends)
-                    self->m_delayedSends = std::make_unique<DelayQueue>(*self->m_pContext);
+                    self->m_delayedSends = std::make_unique<DelayQueue>(*self->m_pIoContext);
+
                 self->queueDelayedPacket(*self->m_delayedSends, std::move(packet), true);
             }
             else
+            {
+                // send할 패킷 큐에 패킷 입력
                 self->enqueueSend(packet.second);
+            }
         }
+
+        // send 작업 등록
         self->startSend();
     });
 }
@@ -165,44 +187,58 @@ void Session::queueSend(const PacketPtr& spPacket, bool bDisconnectAfterSend)
 void Session::Disconnect()
 {
     std::lock_guard lock(m_postMutex);
-    // 먼저 종료 요청 상태로 바꿔 추가 송신을 막고, 실제 소켓 종료는 워커에 맡긴다.
+
+    // 종료 대기 상태로 설정해서 추가적인 send를 막는다. 실제 종료는 워커가 수행한다.
     if (IsConnected() && !m_bDisconnectRequested.exchange(true))
-        asio::post(*m_pContext, [self = shared_from_this()]() { self->Close(); });
+    {
+        asio::post(*m_pIoContext, [self = shared_from_this()]() { self->Close(); });
+    }
 }
 
 void Session::Close()
 {
     std::lock_guard lock(m_sessionMutex);
+
     if (!m_socket)
         return;
 
     {
         std::lock_guard postLock(m_postMutex);
+
         if (m_bConnected.exchange(false))
             NetLibStats::Add(StatGauge::ActiveSessions, -1);
+
         m_pendingSends.clear();
     }
 
     ErrorCode error;
     m_socket->close(error);
     m_socket.reset();
-    // 정상적으로 마지막 쓰기가 끝났거나 먼저 연결이 끊겼으면 종료 타이머를 취소한다.
+
+    // 정상적으로 마지막 send가 끝났거나 먼저 연결이 끊겼으면 종료 타이머를 취소한다.
     m_disconnectTimer.reset();
-    // 패킷 지연 테스트용 타이머를 취소하고 아직 전달하지 않은 패킷을 해제한다.
+
+    // 패킷 지연 테스트용 타이머를 취소하고 아직 전달하지 않은 패킷을 제거한다.
     m_delayedRecvs.reset();
     m_delayedSends.reset();
+
     for (const PacketPtr& spPacket : m_sendQueue)
         NetLibStats::Add(StatGauge::SendQueueBytes, -spPacket->GetTotalSize());
+
     NetLibStats::Add(StatGauge::SendQueuePackets, -static_cast<int64>(m_sendQueue.size()));
+
     m_sendQueue.clear();
 
-    // 진행 중인 송신 버퍼는 취소 완료 핸들러까지 유지한다.
+    // send 진행중인 버퍼는 취소 완료 핸들러까지 유지한다.
+
     // OnConnect 단계에 진입했던 세션에만 OnDisconnect를 통지한다.
     if (m_bAnnounced)
     {
-        if (INetEventHandler* handler = m_spHandler->load())
+        if (INetEventHandler* handler = m_spNetEventHandler->load())
             handler->OnDisconnect(shared_from_this());
     }
+
+    // 연결 끊겼을때 호출할 콜백
     m_onDisconnect(m_sessionId);
 }
 
@@ -220,40 +256,52 @@ void Session::postRecv()
         return;
     }
 
-    // 링버퍼 끝을 넘어갈 때도 빈 구간 두 곳에 한 번의 read로 이어서 받는다.
+    // 링버퍼의 write 가능 구간을 recv 버퍼로 구성한다.
     const int32 directSize = m_recvBuf.GetDirectFreeSize();
     const std::array buffers{
         asio::buffer(m_recvBuf.GetRear(), directSize),
         asio::buffer(m_recvBuf.GetBuffer(), freeSize - directSize)
     };
+
     NetLibStats::Inc(StatCounter::RecvPosted);
+
+    // recv 등록
     m_socket->async_read_some(buffers, [self = shared_from_this()](const ErrorCode& error, size_t bytesTransferred)
     {
         std::lock_guard lock(self->m_sessionMutex);
         if (!self->IsConnected())
             return;
+
         if (error)
         {
             self->closeOnError(error, false);
             return;
         }
+
         NetLibStats::Inc(StatCounter::RecvCompleted);
         NetLibStats::Inc(StatCounter::RecvBytes, bytesTransferred);
         NetLibStats::Add(StatGauge::RecvBufferUsedBytes, static_cast<int64>(bytesTransferred));
+
+        // 링버퍼 offset을 뒤로 밀기
         self->m_recvBuf.MoveRear(static_cast<int32>(bytesTransferred));
+
+        // 수신된 데이터 처리
         self->parseReceivedPackets();
-        // 첫 수신 이후에는 완료 콜백에서 다음 읽기를 하나씩 등록한다.
+
+        // recv 다시 등록
         self->postRecv();
     });
 }
 
 void Session::parseReceivedPackets()
 {
-    // TCP 바이트 스트림에서 완성된 패킷만 꺼낸다. 남은 조각은 다음 read와 합친다.
+    // 링버퍼에서 완전히 수신된 패킷만 꺼내서 처리한다.
     while (IsConnected() && m_recvBuf.GetUseSize() >= static_cast<int32>(sizeof(PacketHeader)))
     {
         PacketHeader header;
         m_recvBuf.Peek(reinterpret_cast<char*>(&header), sizeof(header));
+
+        // 패킷 헤더의 size값 검사
         if (header.size < sizeof(PacketHeader) || header.size > m_maxPacketSize - m_recvPacketReserveSize)
         {
             NetLibStats::Inc(StatCounter::InvalidPacketHeader);
@@ -261,10 +309,12 @@ void Session::parseReceivedPackets()
             Close();
             return;
         }
+
+        // size 만큼 데이터가 수신되었는지 검사
         if (m_recvBuf.GetUseSize() < header.size)
             return;
 
-        // 상위 코드가 Sidecar를 추가할 수 있도록 패킷 길이와 별도로 버퍼 여유를 확보한다.
+        // 패킷 얻기. 패킷의 버퍼 크기는 Sidecar 공간을 추가로 확보해둔다.
         PacketPtr spPacket = m_packetPool.Alloc(static_cast<int32>(header.size) + m_recvPacketReserveSize);
         if (!spPacket)
         {
@@ -272,21 +322,28 @@ void Session::parseReceivedPackets()
             Close();
             return;
         }
+
+        // 패킷에 수신된 데이터 복사
         m_recvBuf.Dequeue(reinterpret_cast<char*>(spPacket->GetRawBuffer()), header.size);
+
         NetLibStats::Add(StatGauge::RecvBufferUsedBytes, -static_cast<int64>(header.size));
         NetLibStats::Inc(StatCounter::RecvPackets);
 
-        // 패킷 지연 테스트용. TCP 수신과 패킷 조립은 끝났고 OnRecv 호출만 늦춘다.
         const int32 delayMs = m_recvDelayMs.load();
         if (delayMs > 0 || (m_delayedRecvs && !m_delayedRecvs->packets.empty()))
         {
+            // 패킷 지연 테스트용. OnRecv 호출을 늦춘다.
             if (!m_delayedRecvs)
-                m_delayedRecvs = std::make_unique<DelayQueue>(*m_pContext);
+                m_delayedRecvs = std::make_unique<DelayQueue>(*m_pIoContext);
+
             const std::chrono::steady_clock::time_point deliverAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(delayMs);
             queueDelayedPacket(*m_delayedRecvs, { deliverAt, spPacket }, false);
         }
         else
+        {
+            // OnRecv 호출. 패킷을 네트워크 이벤트 핸들러에 전달한다.
             deliverPacket(spPacket);
+        }
     }
 }
 
@@ -299,16 +356,19 @@ void Session::enqueueSend(const PacketPtr& spPacket)
 
 void Session::startSend()
 {
-    // 세션마다 쓰기 배치 하나만 진행한다. 완료되면 대기열의 다음 패킷을 모은다.
-    if (!IsConnected() || !m_sendingPackets.empty())
+    if (!IsConnected())
+        return;
+
+    // 세션마다 한번에 하나의 send 작업만 진행되도로 한다.
+    if (!m_sendingPackets.empty())
         return;
 
     if (m_sendQueue.empty())
     {
-        // 진행 중인 쓰기가 없고 패킷 지연 테스트용 송신 큐까지 비었을 때 닫는다.
+        // m_disconnectTimer가 설정되어 있을 때는 진행 중인 send가 없고, 패킷 지연 테스트용 송신 큐도 비었을 때 close한다.
         if (m_disconnectTimer && (!m_delayedSends || m_delayedSends->packets.empty()))
         {
-            // 소켓에 설정된 즉시 종료용 linger를 해제하고, 마지막 데이터 뒤에 TCP FIN을 보낸다.
+            // send가 모두 완료된 뒤 close할 수 있도록 linger 옵션을 해제하고 graceful shutdown 한다.
             ErrorCode error;
             m_socket->set_option(asio::socket_base::linger(false, 0), error);
             m_socket->shutdown(Tcp::socket::shutdown_send, error);
@@ -317,36 +377,46 @@ void Session::startSend()
         return;
     }
 
-    while (!m_sendQueue.empty() && m_sendingPackets.size() < SEND_BUFFER_MAX_SIZE)
+    // send큐에서 패킷 꺼내기
+    while (!m_sendQueue.empty() && m_sendingPackets.size() < MAX_SEND_BATCH_PACKETS)
     {
         PacketPtr spPacket = std::move(m_sendQueue.front());
         m_sendQueue.pop_front();
+
         const int64 bytes = spPacket->GetTotalSize();
+
         NetLibStats::Add(StatGauge::SendQueuePackets, -1);
         NetLibStats::Add(StatGauge::SendQueueBytes, -bytes);
         NetLibStats::Add(StatGauge::SendInFlightPackets, 1);
         NetLibStats::Add(StatGauge::SendInFlightBytes, bytes);
+
         m_sendingPackets.push_back(std::move(spPacket));
     }
+
+    // send 작업 등록
     postSend();
 }
 
 void Session::postSend()
 {
-    // 배치 내 패킷 버퍼를 그대로 참조하고, 부분 쓰기에서는 이미 전송한 바이트만 건너뛴다.
     m_sendBuffers.clear();
     m_sendBuffers.reserve(m_sendingPackets.size());
-    size_t skip = m_sendOffset;
-    size_t remaining = 0;
+
+    size_t skip = m_sendOffset; // send할 전체 데이터에서 skip해야할 바이트 수
+    size_t remaining = 0;       // send해야할 총 바이트 수
     for (const PacketPtr& spPacket : m_sendingPackets)
     {
         const size_t size = spPacket->GetTotalSize();
         if (skip >= size)
         {
+            // skip 해야할 바이트가 있으면 skip이 모두 소모될 때까지 패킷을 그냥 넘긴다.
             skip -= size;
             continue;
         }
+
+        // async_write_some 에 전달할 패킷 버퍼 리스트 만들기
         m_sendBuffers.push_back(asio::buffer(spPacket->GetRawBuffer() + skip, size - skip));
+
         remaining += size - skip;
         skip = 0;
     }
@@ -356,15 +426,20 @@ void Session::postSend()
     m_socket->async_write_some(bufferSequence, [self = shared_from_this(), remaining](const ErrorCode& error, size_t bytesTransferred)
     {
         std::lock_guard lock(self->m_sessionMutex);
+
         if (!self->IsConnected() || error)
         {
             self->clearSendingPackets();
+
             if (error && self->IsConnected())
                 self->closeOnError(error, true);
+
             return;
         }
+
         NetLibStats::Inc(StatCounter::SendCompleted);
         NetLibStats::Inc(StatCounter::SendBytes, bytesTransferred);
+
         if (bytesTransferred < remaining)
         {
             self->m_sendOffset += bytesTransferred;
@@ -372,11 +447,16 @@ void Session::postSend()
             return;
         }
 
-        // 전송 바이트는 write 완료마다 집계하고, 패킷 수와 완료 이벤트는 배치 단위로 처리한다.
         NetLibStats::Inc(StatCounter::SendPackets, self->m_sendingPackets.size());
+
+        // m_sendingPackets 초기화
         self->clearSendingPackets();
-        if (INetEventHandler* handler = self->m_spHandler->load())
+
+        // OnSendComplete 호출
+        if (INetEventHandler* handler = self->m_spNetEventHandler->load())
             handler->OnSendComplete(self);
+
+        // send 다시 시작
         self->startSend();
     });
 }
@@ -384,8 +464,12 @@ void Session::postSend()
 void Session::clearSendingPackets()
 {
     for (const PacketPtr& spPacket : m_sendingPackets)
+    {
         NetLibStats::Add(StatGauge::SendInFlightBytes, -spPacket->GetTotalSize());
+    }
+
     NetLibStats::Add(StatGauge::SendInFlightPackets, -static_cast<int64>(m_sendingPackets.size()));
+
     m_sendBuffers.clear();
     m_sendingPackets.clear();
     m_sendOffset = 0;
@@ -446,8 +530,20 @@ void Session::armDelayTimer(DelayQueue& queue, bool bSend)
 
 void Session::deliverPacket(const PacketPtr& spPacket)
 {
-    if (INetEventHandler* handler = m_spHandler->load())
+    INetEventHandler* handler = m_spNetEventHandler->load();
+    if (handler)
         handler->OnRecv(shared_from_this(), spPacket);
+}
+
+
+bool Session::isKnownError(const ErrorCode& error)
+{
+    return error == asio::error::connection_reset ||
+        error == asio::error::connection_aborted ||
+        error == asio::error::broken_pipe ||
+        error == asio::error::not_connected ||
+        error == asio::error::operation_aborted ||
+        error == asio::error::eof;
 }
 
 void Session::closeOnError(const ErrorCode& error, bool bSend)
@@ -455,7 +551,7 @@ void Session::closeOnError(const ErrorCode& error, bool bSend)
     if (!bSend && error == asio::error::eof)
     {
         NetLibStats::Inc(StatCounter::GracefulDisconnect);
-        // 상대가 먼저 송신 방향을 닫아도 예약한 마지막 응답은 계속 보낼 수 있다.
+
         std::lock_guard lock(m_postMutex);
         if (m_bDisconnectAfterSend)
             return;
@@ -463,19 +559,24 @@ void Session::closeOnError(const ErrorCode& error, bool bSend)
     else
     {
         NetLibStats::Inc(StatCounter::AbnormalDisconnect);
+
         const bool bKnown = isKnownError(error);
-        NetLibStats::Inc(bSend
-            ? (bKnown ? StatCounter::SendKnownFailed : StatCounter::SendUnknownFailed)
-            : (bKnown ? StatCounter::RecvKnownFailed : StatCounter::RecvUnknownFailed));
+        
+        if (bSend)
+            NetLibStats::Inc(bKnown ? StatCounter::SendKnownFailed : StatCounter::SendUnknownFailed);
+        else
+            NetLibStats::Inc(bKnown ? StatCounter::RecvKnownFailed : StatCounter::RecvUnknownFailed);
+
         if (!bKnown)
             logError(std::string(bSend ? "Send failed: " : "Recv failed: ") + error.message());
     }
+
     Close();
 }
 
 void Session::logError(const std::string& message)
 {
-    if (INetEventHandler* handler = m_spHandler->load())
+    if (INetEventHandler* handler = m_spNetEventHandler->load())
         handler->OnLog(LogLevel::Error, shared_from_this(), message);
 }
 
