@@ -106,15 +106,17 @@ private:
 
 
     std::mutex m_postMutex;                   // send 큐 보호. 락 순서: m_sessionMutex -> m_postMutex
-    std::deque<DelayedPacket> m_pendingSends; // send 큐
+    std::vector<DelayedPacket> m_pendingSends; // send 큐
     bool m_bDisconnectAfterSend = false;      // 마지막 send 요청을 받은 뒤 추가 send 요청을 차단한다.
 
 
     std::recursive_mutex m_sessionMutex;    // 세션 상태보호, I/O 완료 콜백 직렬화. 락 순서: m_sessionMutex -> m_postMutex
 
+    std::vector<DelayedPacket> m_processingSends;   // send 큐 swap용 send큐
     std::unique_ptr<Tcp::socket> m_socket;          // 소켓
     RingBuffer m_recvBuf;                           // recv 버퍼
-    std::deque<PacketPtr> m_sendQueue;              // send할 패킷큐. 워커가 소비한다.
+    std::vector<PacketPtr> m_sendQueue;             // send할 패킷큐. 워커가 m_sendQueueIndex 위치 패킷부터 소비한다.
+    size_t m_sendQueueIndex = 0;                    // 다음 send 배치에 넣을 패킷의 인덱스
     std::vector<PacketPtr> m_sendingPackets;        // send 중인 패킷 리스트
     std::vector<asio::const_buffer> m_sendBuffers;  // async_write_some에 넘긴 span이 참조하는 버퍼 목록 보관용 리스트
     size_t m_sendOffset = 0;                        // 현재 send 배치에서 지금까지 send한 바이트 수

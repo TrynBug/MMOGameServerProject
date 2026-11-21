@@ -134,17 +134,16 @@ void Session::queueSend(const PacketPtr& spPacket, bool bDisconnectAfterSend)
         // send 작업 직렬화를 위해 세션 lock을 잡음
         std::lock_guard sessionLock(self->m_sessionMutex);
 
-        std::deque<DelayedPacket> pending;
+        if (!self->IsConnected())
+            return;
+
         bool bDisconnectAfterSend;
         {
             // send큐에서 패킷 꺼내기
             std::lock_guard postLock(self->m_postMutex);
-            pending.swap(self->m_pendingSends);
+            self->m_processingSends.swap(self->m_pendingSends);
             bDisconnectAfterSend = self->m_bDisconnectAfterSend;
         }
-
-        if (!self->IsConnected())
-            return;
 
         if (bDisconnectAfterSend)
         {
@@ -161,9 +160,10 @@ void Session::queueSend(const PacketPtr& spPacket, bool bDisconnectAfterSend)
             }
         }
 
-        for (DelayedPacket& packet : pending)
+        const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+        for (DelayedPacket& packet : self->m_processingSends)
         {
-            if (packet.first > std::chrono::steady_clock::now() ||
+            if (packet.first > now ||
                 (self->m_delayedSends && !self->m_delayedSends->packets.empty()))
             {
                 // 패킷 지연 테스트용. 지연 테스트 중일때는 이미 지연 큐에서 기다리는 패킷이 있으면 그 뒤에 붙인다.
@@ -178,6 +178,9 @@ void Session::queueSend(const PacketPtr& spPacket, bool bDisconnectAfterSend)
                 self->enqueueSend(packet.second);
             }
         }
+
+        // swap용 send큐 비우기
+        self->m_processingSends.clear();
 
         // send 작업 등록
         self->startSend();
@@ -222,12 +225,13 @@ void Session::Close()
     m_delayedRecvs.reset();
     m_delayedSends.reset();
 
-    for (const PacketPtr& spPacket : m_sendQueue)
-        NetLibStats::Add(StatGauge::SendQueueBytes, -spPacket->GetTotalSize());
+    for (size_t i = m_sendQueueIndex; i < m_sendQueue.size(); ++i)
+        NetLibStats::Add(StatGauge::SendQueueBytes, -m_sendQueue[i]->GetTotalSize());
 
-    NetLibStats::Add(StatGauge::SendQueuePackets, -static_cast<int64>(m_sendQueue.size()));
+    NetLibStats::Add(StatGauge::SendQueuePackets, -static_cast<int64>(m_sendQueue.size() - m_sendQueueIndex));
 
     m_sendQueue.clear();
+    m_sendQueueIndex = 0;
 
     // send 진행중인 버퍼는 취소 완료 핸들러까지 유지한다.
 
@@ -363,7 +367,7 @@ void Session::startSend()
     if (!m_sendingPackets.empty())
         return;
 
-    if (m_sendQueue.empty())
+    if (m_sendQueueIndex == m_sendQueue.size())
     {
         // m_disconnectTimer가 설정되어 있을 때는 진행 중인 send가 없고, 패킷 지연 테스트용 송신 큐도 비었을 때 close한다.
         if (m_disconnectTimer && (!m_delayedSends || m_delayedSends->packets.empty()))
@@ -378,10 +382,10 @@ void Session::startSend()
     }
 
     // send큐에서 패킷 꺼내기
-    while (!m_sendQueue.empty() && m_sendingPackets.size() < MAX_SEND_BATCH_PACKETS)
+    while (m_sendQueueIndex < m_sendQueue.size() && m_sendingPackets.size() < MAX_SEND_BATCH_PACKETS)
     {
-        PacketPtr spPacket = std::move(m_sendQueue.front());
-        m_sendQueue.pop_front();
+        PacketPtr spPacket = std::move(m_sendQueue[m_sendQueueIndex]);
+        m_sendQueueIndex++;
 
         const int64 bytes = spPacket->GetTotalSize();
 
@@ -391,6 +395,19 @@ void Session::startSend()
         NetLibStats::Add(StatGauge::SendInFlightBytes, bytes);
 
         m_sendingPackets.push_back(std::move(spPacket));
+    }
+
+    if (m_sendQueueIndex == m_sendQueue.size())
+    {
+        m_sendQueue.clear();
+        m_sendQueueIndex = 0;
+    }
+    else if (m_sendQueueIndex >= m_sendQueue.size() - m_sendQueueIndex)
+    {
+        // 소비한 패킷수가 size의 절반 이상이면 남은 패킷을 앞으로 옮겨 size가 계속 늘어나는 것을 막는다.
+        m_sendQueue.erase(m_sendQueue.begin(),
+            m_sendQueue.begin() + static_cast<std::vector<PacketPtr>::difference_type>(m_sendQueueIndex));
+        m_sendQueueIndex = 0;
     }
 
     // send 작업 등록
