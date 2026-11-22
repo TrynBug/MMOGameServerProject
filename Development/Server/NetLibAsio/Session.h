@@ -6,7 +6,6 @@
 
 #include <boost/asio.hpp>
 #include <atomic>
-#include <deque>
 #include <functional>
 #include <mutex>
 #include <vector>
@@ -50,7 +49,7 @@ public:
     void SetUserData(std::shared_ptr<void> spData) override { m_spUserData.store(std::move(spData)); }
     std::shared_ptr<void> GetUserData() const override { return m_spUserData.load(); }
 
-    // 패킷 지연 테스트용 함수
+    // 패킷 지연 테스트용 인터페이스. 현재는 동작하지 않으며 추후 구현을 위해 유지한다.
     void SetSimulatedDelay(int32 recvMs, int32 sendMs) override;
 
     void Start(bool bAccept);
@@ -59,18 +58,6 @@ public:
     static void SetSocketOptions(Tcp::socket& socket, bool bUseNagle);
 
 private:
-    // 패킷 지연 테스트에서 사용할 전달 예정 시각과 패킷
-    using DelayedPacket = std::pair<std::chrono::steady_clock::time_point, PacketPtr>;
-
-    // 패킷 지연 테스트 큐
-    struct DelayQueue
-    {
-        explicit DelayQueue(asio::io_context& context) : timer(context) {}
-
-        asio::steady_timer timer;          // 큐의 맨 앞 패킷이 전달될 시각을 기다린다.
-        std::deque<DelayedPacket> packets; // 패킷 도착 순서대로 보관한다.
-    };
-
     void postRecv();
     void parseReceivedPackets();
     void queueSend(const PacketPtr& spPacket, bool bDisconnectAfterSend);
@@ -79,8 +66,6 @@ private:
     void postSend();
 
     void clearSendingPackets();
-    void queueDelayedPacket(DelayQueue& queue, DelayedPacket packet, bool bSend);
-    void armDelayTimer(DelayQueue& queue, bool bSend);
     void deliverPacket(const PacketPtr& spPacket);
 
     bool isKnownError(const ErrorCode& error);
@@ -120,11 +105,6 @@ private:
     std::vector<PacketPtr> m_sendingPackets;        // send 중인 패킷 리스트
     std::vector<asio::const_buffer> m_sendBuffers;  // async_write_some에 넘긴 span이 참조하는 버퍼 목록 보관용 리스트
     size_t m_sendOffset = 0;                        // 현재 send 배치에서 지금까지 send한 바이트 수
-
-    std::atomic<int32> m_recvDelayMs{ 0 };      // 패킷 지연 테스트용 recv 지연 설정(ms)
-    std::atomic<int32> m_sendDelayMs{ 0 };      // 패킷 지연 테스트용 send 지연 설정(ms)
-    std::unique_ptr<DelayQueue> m_delayedRecvs; // 패킷 지연 테스트용 recv 큐
-    std::unique_ptr<DelayQueue> m_delayedSends; // 패킷 지연 테스트용 send 큐
 
     std::unique_ptr<asio::steady_timer> m_disconnectTimer; // close 대기를 기다릴때 사용하는 타이머
 

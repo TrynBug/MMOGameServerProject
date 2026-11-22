@@ -2,7 +2,6 @@
 #include "../NetLibCommon/NetLibStats.h"
 #include "../NetLibCommon/PacketPool.h"
 
-#include <algorithm>
 #include <array>
 #include <span>
 
@@ -154,30 +153,10 @@ void Session::queueSend(const PacketPtr& spPacket, bool bDisconnectAfterSend)
             }
         }
 
-        // 패킷 지연 테스트 중인지 여부
-        const int32 delayMs = self->m_sendDelayMs.load();
-        const bool bDelaySend = delayMs > 0 || (self->m_delayedSends && !self->m_delayedSends->packets.empty());
-
         for (PacketPtr& spPacket : self->m_processingSends)
         {
-            if (bDelaySend)
-            {
-                // 패킷 지연 테스트용. 지연된 패킷이 send되어야 할 시간을 계산한다.
-                const std::chrono::steady_clock::time_point deliverAt = delayMs > 0
-                    ? std::chrono::steady_clock::now() + std::chrono::milliseconds(delayMs)
-                    : std::chrono::steady_clock::time_point{};
-
-                if (!self->m_delayedSends)
-                    self->m_delayedSends = std::make_unique<DelayQueue>(*self->m_pIoContext);
-
-                // 지연 테스트 중일때는 이미 지연 큐에서 기다리는 패킷이 있으면 그 뒤에 붙인다.
-                self->queueDelayedPacket(*self->m_delayedSends, { deliverAt, std::move(spPacket) }, true);
-            }
-            else
-            {
-                // send할 패킷 큐에 패킷 입력
-                self->enqueueSend(spPacket);
-            }
+            // send할 패킷 큐에 패킷 입력
+            self->enqueueSend(spPacket);
         }
 
         // swap용 send큐 비우기
@@ -221,10 +200,6 @@ void Session::Close()
 
     // 정상적으로 마지막 send가 끝났거나 먼저 연결이 끊겼으면 종료 타이머를 취소한다.
     m_disconnectTimer.reset();
-
-    // 패킷 지연 테스트용 타이머를 취소하고 아직 전달하지 않은 패킷을 제거한다.
-    m_delayedRecvs.reset();
-    m_delayedSends.reset();
 
     for (size_t i = m_sendQueueIndex; i < m_sendQueue.size(); ++i)
         NetLibStats::Add(StatGauge::SendQueueBytes, -m_sendQueue[i]->GetTotalSize());
@@ -301,7 +276,6 @@ void Session::postRecv()
 void Session::parseReceivedPackets()
 {
     // 링버퍼에서 완전히 수신된 패킷만 꺼내서 처리한다.
-    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
     while (IsConnected() && m_recvBuf.GetUseSize() >= static_cast<int32>(sizeof(PacketHeader)))
     {
         PacketHeader header;
@@ -335,21 +309,8 @@ void Session::parseReceivedPackets()
         NetLibStats::Add(StatGauge::RecvBufferUsedBytes, -static_cast<int64>(header.size));
         NetLibStats::Inc(StatCounter::RecvPackets);
 
-        const int32 delayMs = m_recvDelayMs.load();
-        if (delayMs > 0 || (m_delayedRecvs && !m_delayedRecvs->packets.empty()))
-        {
-            // 패킷 지연 테스트용. OnRecv 호출을 늦춘다.
-            if (!m_delayedRecvs)
-                m_delayedRecvs = std::make_unique<DelayQueue>(*m_pIoContext);
-
-            const std::chrono::steady_clock::time_point deliverAt = now + std::chrono::milliseconds(delayMs);
-            queueDelayedPacket(*m_delayedRecvs, { deliverAt, spPacket }, false);
-        }
-        else
-        {
-            // OnRecv 호출. 패킷을 네트워크 이벤트 핸들러에 전달한다.
-            deliverPacket(spPacket);
-        }
+        // OnRecv 호출. 패킷을 네트워크 이벤트 핸들러에 전달한다.
+        deliverPacket(spPacket);
     }
 }
 
@@ -371,8 +332,8 @@ void Session::startSend()
 
     if (m_sendQueueIndex == m_sendQueue.size())
     {
-        // m_disconnectTimer가 설정되어 있을 때는 진행 중인 send가 없고, 패킷 지연 테스트용 송신 큐도 비었을 때 close한다.
-        if (m_disconnectTimer && (!m_delayedSends || m_delayedSends->packets.empty()))
+        // 마지막 패킷까지 send가 모두 완료되었으면 close한다.
+        if (m_disconnectTimer)
         {
             // send가 모두 완료된 뒤 close할 수 있도록 linger 옵션을 해제하고 graceful shutdown 한다.
             ErrorCode error;
@@ -491,67 +452,9 @@ void Session::clearSendingPackets()
     m_sendOffset = 0;
 }
 
-// 패킷 지연 테스트용 설정
-void Session::SetSimulatedDelay(int32 recvMs, int32 sendMs)
+// 추후 패킷 지연 테스트 기능을 다시 구현할 때 사용할 인터페이스를 유지한다.
+void Session::SetSimulatedDelay(int32 /*recvMs*/, int32 /*sendMs*/)
 {
-    m_recvDelayMs.store(std::max(0, recvMs));
-    m_sendDelayMs.store(std::max(0, sendMs));
-}
-
-// 패킷 지연 테스트용 큐에 패킷을 추가한다. m_sessionMutex를 획득한 상태에서 호출해야 한다.
-void Session::queueDelayedPacket(DelayQueue& queue, DelayedPacket packet, bool bSend)
-{
-    const bool bEmpty = queue.packets.empty();
-
-    // 지연 시간값을 중간에 줄여도 새 패킷의 전달 시각을 앞 패킷보다 빠르게 잡지 않는다.
-    if (!bEmpty)
-        packet.first = std::max(packet.first, queue.packets.back().first);
-
-    queue.packets.push_back(std::move(packet));
-    if (bEmpty)
-        armDelayTimer(queue, bSend);
-}
-
-// 패킷 지연 테스트용
-void Session::armDelayTimer(DelayQueue& queue, bool bSend)
-{
-    // 지연 시간까지 기다림
-    queue.timer.expires_at(queue.packets.front().first);
-    queue.timer.async_wait([self = shared_from_this(), bSend](const ErrorCode& error)
-    {
-        std::lock_guard lock(self->m_sessionMutex);
-
-        std::unique_ptr<DelayQueue>& queue = bSend ? self->m_delayedSends : self->m_delayedRecvs;
-        if (error || !self->IsConnected())
-            return;
-
-        // 워커가 깨어날 때 이미 전달 시각이 지난 패킷은 한 번에 순서대로 처리한다.
-        // 송신 패킷은 소켓 send 대기열에 넣고, 수신 패킷은 OnRecv에 전달한다.
-        const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-        while (self->IsConnected() && 
-               !queue->packets.empty() &&
-               queue->packets.front().first <= now)
-        {
-            PacketPtr spPacket = std::move(queue->packets.front().second);
-
-            queue->packets.pop_front();
-            if (bSend)
-                self->enqueueSend(spPacket);
-            else
-                self->deliverPacket(spPacket);
-        }
-
-        if (!self->IsConnected())
-            return;
-
-        // 아직 전달할 시간이 되지 않은 패킷은 다음번에 처리한다.
-        if (!queue->packets.empty())
-            self->armDelayTimer(*queue, bSend);
-
-        // send 다시 시작
-        if (bSend)
-            self->startSend();
-    });
 }
 
 void Session::deliverPacket(const PacketPtr& spPacket)
