@@ -472,10 +472,6 @@ void Session::postSend()
         // m_sendingPackets 초기화
         self->clearSendingPackets();
 
-        // OnSendComplete 호출
-        if (INetEventHandler* handler = self->m_spNetEventHandler->load())
-            handler->OnSendComplete(self);
-
         // send 다시 시작
         self->startSend();
     });

@@ -499,12 +499,6 @@ void Session::OnSendCompleted(DWORD bytesTransferred)
         return;
     }
 
-    // Send 완료 콜백
-    if (m_pNetBase != nullptr && m_pNetBase->GetEventHandler() != nullptr)
-    {
-        m_pNetBase->GetEventHandler()->OnSendComplete(shared_from_this());
-    }
-
     trySendNext();
 }
 
