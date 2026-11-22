@@ -6,8 +6,10 @@
 
 #include <boost/asio.hpp>
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace netlib
@@ -53,20 +55,22 @@ public:
     void SetSimulatedDelay(int32 recvMs, int32 sendMs) override;
 
     void Start(bool bAccept);
+
     void Close();
+    // 최종 Shutdown에서 모든 세션을 Close한 뒤, 네트워크 이벤트 핸들러를 제거하기 전에 호출한다.
+    void WaitForRecvCallback();
 
     static void SetSocketOptions(Tcp::socket& socket, bool bUseNagle);
 
 private:
     void postRecv();
-    void parseReceivedPackets();
+    void notifyDisconnect();
     void queueSend(const PacketPtr& spPacket, bool bDisconnectAfterSend);
     void enqueueSend(const PacketPtr& spPacket);
     void startSend();
     void postSend();
 
     void clearSendingPackets();
-    void deliverPacket(const PacketPtr& spPacket);
 
     bool isKnownError(const ErrorCode& error);
     void closeOnError(const ErrorCode& error, bool bSend);
@@ -95,11 +99,14 @@ private:
     bool m_bDisconnectAfterSend = false;      // 마지막 send 요청을 받은 뒤 추가 send 요청을 차단한다.
 
 
-    std::recursive_mutex m_sessionMutex;    // 세션 상태보호, I/O 완료 콜백 직렬화. 락 순서: m_sessionMutex -> m_postMutex
+    std::recursive_mutex m_sessionMutex;    // 소켓, 송수신 큐, 종료 상태 보호. 락 순서: m_sessionMutex -> m_postMutex
 
     std::vector<PacketPtr> m_processingSends;       // send 큐 swap용 큐
     std::unique_ptr<Tcp::socket> m_socket;          // 소켓
     RingBuffer m_recvBuf;                           // recv 버퍼
+    std::vector<PacketPtr> m_recvPackets;           // OnRecv 콜백을 호출할 패킷 리스트
+    std::thread::id m_recvCallbackThread;           // OnRecv 실행중인 스레드. 기본값이면 실행 중인 콜백이 없다는 의미.
+    std::condition_variable_any m_recvCallbackCv;   // OnRecv 콜백이 완료될때까지 기다릴때 사용하는 CV. Shutdown에서 사용함
     std::vector<PacketPtr> m_sendQueue;             // send할 패킷큐. 워커가 m_sendQueueIndex 위치 패킷부터 소비한다.
     size_t m_sendQueueIndex = 0;                    // 다음 send 배치에 넣을 패킷의 인덱스
     std::vector<PacketPtr> m_sendingPackets;        // send 중인 패킷 리스트
@@ -108,6 +115,7 @@ private:
 
     std::unique_ptr<asio::steady_timer> m_disconnectTimer; // close 대기를 기다릴때 사용하는 타이머
 
+    bool m_bDisconnectNotified = false;           // 연결끊김 콜백 실행했는지 여부
     bool m_bAnnounced = false;   // OnConnect 단계까지 진행한 세션에 OnDisconnect를 전달하기 위한 플래그
 };
 

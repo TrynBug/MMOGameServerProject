@@ -100,6 +100,10 @@ struct NetServer::State : std::enable_shared_from_this<State>
         for (const SessionPtr& spSession : activeSessions)
             spSession->Close();
 
+        // 모든 소켓을 먼저 닫은 뒤 OnRecv 콜백 완료를 기다린다. 대기 중에는 State 락을 잡지 않는다.
+        for (const SessionPtr& spSession : activeSessions)
+            spSession->WaitForRecvCallback();
+
         // 네트워크 이벤트 핸들러 제거
         spNetEventHandler->store(nullptr);
     }

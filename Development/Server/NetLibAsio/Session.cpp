@@ -174,7 +174,10 @@ void Session::Disconnect()
     // 종료 대기 상태로 설정해서 추가적인 send를 막는다. 실제 종료는 워커가 수행한다.
     if (IsConnected() && !m_bDisconnectRequested.exchange(true))
     {
-        asio::post(*m_pIoContext, [self = shared_from_this()]() { self->Close(); });
+        asio::post(*m_pIoContext, [self = shared_from_this()]()
+        {
+            self->Close();
+        });
     }
 }
 
@@ -210,6 +213,32 @@ void Session::Close()
     m_sendQueueIndex = 0;
 
     // send 진행중인 버퍼는 취소 완료 핸들러까지 유지한다.
+
+    notifyDisconnect();
+}
+
+void Session::WaitForRecvCallback()
+{
+    std::unique_lock lock(m_sessionMutex);
+
+    // OnRecv 콜백이 완료될 때까지 기다림.
+    m_recvCallbackCv.wait(lock, [this]()
+    {
+        return m_recvCallbackThread == std::thread::id{} || m_recvCallbackThread == std::this_thread::get_id();
+    });
+}
+
+// 연결끊김 콜백 호출해주기
+void Session::notifyDisconnect()
+{
+    if (m_socket || m_bDisconnectNotified)
+        return;
+
+    // 다른 스레드가 OnRecv를 실행 중이면 연결끊김 콜백은 OnRecv 실행중인 워커가 호출해줌
+    if (m_recvCallbackThread != std::thread::id{} && m_recvCallbackThread != std::this_thread::get_id())
+        return;
+
+    m_bDisconnectNotified = true;
 
     // OnConnect 단계에 진입했던 세션에만 OnDisconnect를 통지한다.
     if (m_bAnnounced)
@@ -248,7 +277,7 @@ void Session::postRecv()
     // recv 등록
     m_socket->async_read_some(buffers, [self = shared_from_this()](const ErrorCode& error, size_t bytesTransferred)
     {
-        std::lock_guard lock(self->m_sessionMutex);
+        std::unique_lock lock(self->m_sessionMutex);
         if (!self->IsConnected())
             return;
 
@@ -265,53 +294,84 @@ void Session::postRecv()
         // 링버퍼 offset을 뒤로 밀기
         self->m_recvBuf.MoveRear(static_cast<int32>(bytesTransferred));
 
-        // 수신된 데이터 처리
-        self->parseReceivedPackets();
+        // 수신 완료된 패킷을 m_recvPackets 에 모은다. 중간에 파싱 오류가 발생했을때는 지금까지 모은 정상 패킷을 처리한 뒤 오류를 처리한다.
+        const char* parseError = nullptr;
+        while (self->IsConnected() && self->m_recvBuf.GetUseSize() >= static_cast<int32>(sizeof(PacketHeader)))
+        {
+            PacketHeader header;
+            self->m_recvBuf.Peek(reinterpret_cast<char*>(&header), sizeof(header));
+
+            // 패킷 헤더의 size값 검사
+            if (header.size < sizeof(PacketHeader) || header.size > self->m_maxPacketSize - self->m_recvPacketReserveSize)
+            {
+                NetLibStats::Inc(StatCounter::InvalidPacketHeader);
+                parseError = "Invalid packet size";
+                break;
+            }
+
+            // size 만큼 데이터가 수신되었는지 검사
+            if (self->m_recvBuf.GetUseSize() < header.size)
+                break;
+
+            // 패킷 얻기. 패킷의 버퍼 크기는 Sidecar 공간을 추가로 확보해둔다.
+            PacketPtr spPacket = self->m_packetPool.Alloc(static_cast<int32>(header.size) + self->m_recvPacketReserveSize);
+            if (!spPacket)
+            {
+                parseError = "PacketPool alloc failed";
+                break;
+            }
+
+            // 패킷에 수신된 데이터 복사
+            self->m_recvBuf.Dequeue(reinterpret_cast<char*>(spPacket->GetRawBuffer()), header.size);
+
+            NetLibStats::Add(StatGauge::RecvBufferUsedBytes, -static_cast<int64>(header.size));
+            NetLibStats::Inc(StatCounter::RecvPackets);
+
+            // 패킷 모아두기
+            self->m_recvPackets.push_back(std::move(spPacket));
+        }
+
+        // 수신한 패킷들을 OnRecv로 전달한다.
+        INetEventHandler* handler = self->m_spNetEventHandler->load();
+        if (handler && !self->m_recvPackets.empty())
+        {
+            self->m_recvCallbackThread = std::this_thread::get_id();
+
+            // 세션lock 해제 후 OnRecv
+            lock.unlock();
+            for (const PacketPtr& spPacket : self->m_recvPackets)
+            {
+                if (!self->IsConnected())
+                    break;
+
+                handler->OnRecv(self, spPacket);
+            }
+            lock.lock();
+
+            self->m_recvCallbackThread = {};
+        }
+
+        self->m_recvPackets.clear();
+
+        // 연결이 끊긴경우 연결끊김 알림
+        if (!self->m_socket)
+        {
+            self->notifyDisconnect();
+            self->m_recvCallbackCv.notify_all();
+            return;
+        }
+
+        // 파싱 오류 발생 시 연결 끊기
+        if (parseError && self->IsConnected())
+        {
+            self->logError(parseError);
+            self->Close();
+            return;
+        }
 
         // recv 다시 등록
         self->postRecv();
     });
-}
-
-void Session::parseReceivedPackets()
-{
-    // 링버퍼에서 완전히 수신된 패킷만 꺼내서 처리한다.
-    while (IsConnected() && m_recvBuf.GetUseSize() >= static_cast<int32>(sizeof(PacketHeader)))
-    {
-        PacketHeader header;
-        m_recvBuf.Peek(reinterpret_cast<char*>(&header), sizeof(header));
-
-        // 패킷 헤더의 size값 검사
-        if (header.size < sizeof(PacketHeader) || header.size > m_maxPacketSize - m_recvPacketReserveSize)
-        {
-            NetLibStats::Inc(StatCounter::InvalidPacketHeader);
-            logError("Invalid packet size");
-            Close();
-            return;
-        }
-
-        // size 만큼 데이터가 수신되었는지 검사
-        if (m_recvBuf.GetUseSize() < header.size)
-            return;
-
-        // 패킷 얻기. 패킷의 버퍼 크기는 Sidecar 공간을 추가로 확보해둔다.
-        PacketPtr spPacket = m_packetPool.Alloc(static_cast<int32>(header.size) + m_recvPacketReserveSize);
-        if (!spPacket)
-        {
-            logError("PacketPool alloc failed");
-            Close();
-            return;
-        }
-
-        // 패킷에 수신된 데이터 복사
-        m_recvBuf.Dequeue(reinterpret_cast<char*>(spPacket->GetRawBuffer()), header.size);
-
-        NetLibStats::Add(StatGauge::RecvBufferUsedBytes, -static_cast<int64>(header.size));
-        NetLibStats::Inc(StatCounter::RecvPackets);
-
-        // OnRecv 호출. 패킷을 네트워크 이벤트 핸들러에 전달한다.
-        deliverPacket(spPacket);
-    }
 }
 
 void Session::enqueueSend(const PacketPtr& spPacket)
@@ -456,14 +516,6 @@ void Session::clearSendingPackets()
 void Session::SetSimulatedDelay(int32 /*recvMs*/, int32 /*sendMs*/)
 {
 }
-
-void Session::deliverPacket(const PacketPtr& spPacket)
-{
-    INetEventHandler* handler = m_spNetEventHandler->load();
-    if (handler)
-        handler->OnRecv(shared_from_this(), spPacket);
-}
-
 
 bool Session::isKnownError(const ErrorCode& error)
 {

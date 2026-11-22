@@ -135,6 +135,10 @@ struct NetClient::State : std::enable_shared_from_this<State>
         for (const SessionPtr& spSession : activeSessions)
             spSession->Close();
 
+        // 일반 Disconnect와 달리 최종 Shutdown은 네트워크 이벤트 핸들러를 제거하기 전에 OnRecv 콜백 완료까지 기다린다.
+        for (const SessionPtr& spSession : activeSessions)
+            spSession->WaitForRecvCallback();
+
         // 네트워크 이벤트 핸들러 제거
         spNetEventHandler->store(nullptr);
     }
