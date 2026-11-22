@@ -51,7 +51,7 @@ public:
     void SetUserData(std::shared_ptr<void> spData) override { m_spUserData.store(std::move(spData)); }
     std::shared_ptr<void> GetUserData() const override { return m_spUserData.load(); }
 
-    // 패킷 지연 테스트용 인터페이스. 현재는 동작하지 않으며 추후 구현을 위해 유지한다.
+    // 패킷 지연 테스트용. NETLIB_ENABLE_PACKET_DELAY_TEST가 정의된 빌드에서만 동작한다.
     void SetSimulatedDelay(int32 recvMs, int32 sendMs) override;
 
     void Start(bool bAccept);
@@ -114,6 +114,16 @@ private:
     size_t m_sendOffset = 0;                        // 현재 send 배치에서 지금까지 send한 바이트 수
 
     std::unique_ptr<asio::steady_timer> m_disconnectTimer; // close 대기를 기다릴때 사용하는 타이머
+
+#ifdef NETLIB_ENABLE_PACKET_DELAY_TEST
+    // 패킷 지연 테스트 전용. 모든 멤버는 m_sessionMutex로 보호하며, 일반 빌드에는 포함하지 않는다.
+    int32 m_recvDelayMs = 0;
+    int32 m_sendDelayMs = 0;
+    std::unique_ptr<asio::steady_timer> m_recvDelayTimer; // recv를 지연시킬때 사용하는 타이머
+    std::unique_ptr<asio::steady_timer> m_sendDelayTimer; // send를 지연시킬때 사용하는 타이머
+    std::vector<PacketPtr> m_delayedSends;                // 타이머가 기다리는 동안 들어온 send 패킷
+    bool m_bSendDelayPending = false;                     // 이미 send 지연 타이머가 대기 중인지 여부
+#endif
 
     bool m_bDisconnectNotified = false;           // 연결끊김 콜백 실행했는지 여부
     bool m_bAnnounced = false;   // OnConnect 단계까지 진행한 세션에 OnDisconnect를 전달하기 위한 플래그

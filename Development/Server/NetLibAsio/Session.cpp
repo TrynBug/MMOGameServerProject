@@ -153,6 +153,40 @@ void Session::queueSend(const PacketPtr& spPacket, bool bDisconnectAfterSend)
             }
         }
 
+#ifdef NETLIB_ENABLE_PACKET_DELAY_TEST
+        // 패킷 지연 테스트용. 테스트 중간에 지연 설정을 꺼도 대기중인 패킷 뒤에 붙여서 send 순서를 유지한다.
+        if (self->m_sendDelayMs > 0 || self->m_bSendDelayPending)
+        {
+            for (PacketPtr& spPacket : self->m_processingSends)
+                self->m_delayedSends.push_back(std::move(spPacket));
+
+            self->m_processingSends.clear();
+
+            if (!self->m_bSendDelayPending)
+            {
+                self->m_bSendDelayPending = true;
+                if (!self->m_sendDelayTimer)
+                    self->m_sendDelayTimer = std::make_unique<asio::steady_timer>(*self->m_pIoContext);
+
+                self->m_sendDelayTimer->expires_after(std::chrono::milliseconds(self->m_sendDelayMs));
+                self->m_sendDelayTimer->async_wait([self](const ErrorCode& error)
+                {
+                    std::lock_guard lock(self->m_sessionMutex);
+                    if (error || !self->IsConnected())
+                        return;
+
+                    self->m_bSendDelayPending = false;
+                    for (const PacketPtr& spPacket : self->m_delayedSends)
+                        self->enqueueSend(spPacket);
+
+                    self->m_delayedSends.clear();
+                    self->startSend();
+                });
+            }
+            return;
+        }
+#endif
+
         for (PacketPtr& spPacket : self->m_processingSends)
         {
             // send할 패킷 큐에 패킷 입력
@@ -203,6 +237,14 @@ void Session::Close()
 
     // 정상적으로 마지막 send가 끝났거나 먼저 연결이 끊겼으면 종료 타이머를 취소한다.
     m_disconnectTimer.reset();
+
+#ifdef NETLIB_ENABLE_PACKET_DELAY_TEST
+    // 패킷 지연 테스트를 취소한다.
+    m_recvDelayTimer.reset();
+    m_sendDelayTimer.reset();
+    m_delayedSends.clear();
+    m_bSendDelayPending = false;
+#endif
 
     for (size_t i = m_sendQueueIndex; i < m_sendQueue.size(); ++i)
         NetLibStats::Add(StatGauge::SendQueueBytes, -m_sendQueue[i]->GetTotalSize());
@@ -277,6 +319,11 @@ void Session::postRecv()
     // recv 등록
     m_socket->async_read_some(buffers, [self = shared_from_this()](const ErrorCode& error, size_t bytesTransferred)
     {
+#ifdef NETLIB_ENABLE_PACKET_DELAY_TEST
+        // 패킷 지연 테스트용.
+        auto completeRecv = [self, error, bytesTransferred]()
+        {
+#endif
         std::unique_lock lock(self->m_sessionMutex);
         if (!self->IsConnected())
             return;
@@ -371,6 +418,33 @@ void Session::postRecv()
 
         // recv 다시 등록
         self->postRecv();
+#ifdef NETLIB_ENABLE_PACKET_DELAY_TEST
+        };
+
+        {
+            std::lock_guard lock(self->m_sessionMutex);
+            if (!self->IsConnected())
+                return;
+
+            // 정상적인 recv 패킷만 지연시킨다. 다음 recv는 completeRecv가 끝난 뒤 등록하므로 recv 순서가 유지된다.
+            if (!error && self->m_recvDelayMs > 0)
+            {
+                if (!self->m_recvDelayTimer)
+                    self->m_recvDelayTimer = std::make_unique<asio::steady_timer>(*self->m_pIoContext);
+
+                self->m_recvDelayTimer->expires_after(std::chrono::milliseconds(self->m_recvDelayMs));
+                self->m_recvDelayTimer->async_wait([self, completeRecv = std::move(completeRecv)](const ErrorCode& timerError)
+                {
+                    if (!timerError)
+                        completeRecv();
+                });
+                return;
+            }
+        }
+
+        // 외부 락 없이 호출해야 completeRecv 안에서 OnRecv를 실행할 때 세션 락을 완전히 풀 수 있다.
+        completeRecv();
+#endif
     });
 }
 
@@ -392,6 +466,12 @@ void Session::startSend()
 
     if (m_sendQueueIndex == m_sendQueue.size())
     {
+#ifdef NETLIB_ENABLE_PACKET_DELAY_TEST
+        // 마지막 send 패킷이 지연 배치에 남아 있으면 타이머 만료 후 send할 때까지 종료하지 않는다.
+        if (m_bSendDelayPending)
+            return;
+#endif
+
         // 마지막 패킷까지 send가 모두 완료되었으면 close한다.
         if (m_disconnectTimer)
         {
@@ -512,9 +592,14 @@ void Session::clearSendingPackets()
     m_sendOffset = 0;
 }
 
-// 추후 패킷 지연 테스트 기능을 다시 구현할 때 사용할 인터페이스를 유지한다.
-void Session::SetSimulatedDelay(int32 /*recvMs*/, int32 /*sendMs*/)
+// 패킷 지연 테스트용. 지연 시간을 설정한다.
+void Session::SetSimulatedDelay(int32 recvMs, int32 sendMs)
 {
+#ifdef NETLIB_ENABLE_PACKET_DELAY_TEST
+    std::lock_guard lock(m_sessionMutex);
+    m_recvDelayMs = recvMs > 0 ? recvMs : 0;
+    m_sendDelayMs = sendMs > 0 ? sendMs : 0;
+#endif
 }
 
 bool Session::isKnownError(const ErrorCode& error)
