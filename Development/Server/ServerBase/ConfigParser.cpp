@@ -2,18 +2,32 @@
 #include "ConfigParser.h"
 #include "Logger.h"
 
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 
 namespace serverbase
 {
 
-bool ConfigParser::Load(const std::string& filePath)
+bool ConfigParser::Load(int argc, char* argv[], const std::string& defaultFilePath)
 {
+    std::string filePath = defaultFilePath;
+    if (argc != 1)
+    {
+        if (argc != 3 || std::string(argv[1]) != "--config" || argv[2][0] == '\0')
+        {
+            std::fprintf(stderr, "Usage: %s [--config <ini-path>]\n", argv[0]);
+            return false;
+        }
+
+        filePath = argv[2];
+    }
+
     std::ifstream file(filePath);
     if (!file.is_open())
     {
         LOG_WRITE(LogLevel::Error, std::format("cannot open file: {}", filePath));
+        std::fprintf(stderr, "Cannot load config file: %s\n", filePath.c_str());
         return false;
     }
 

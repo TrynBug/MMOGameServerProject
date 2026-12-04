@@ -15,13 +15,13 @@ namespace serverbase
 // 
 // 사용 예:
 //   Config cfg;
-//   cfg.Load("server.ini");
+//   cfg.Load(argc, argv, "server.ini");
 //   int32 port = cfg.GetInt32("Network", "Port", 8080);
 //   std::string ip = cfg.GetString("Network", "IP", "0.0.0.0");
 class ConfigParser
 {
 public:
-    bool Load(const std::string& filePath);
+    bool Load(int argc, char* argv[], const std::string& defaultFilePath);
 
     std::string GetString(const std::string& section, const std::string& key, const std::string& defaultValue = "") const;
     int32 GetInt32(const std::string& section, const std::string& key, int32 defaultValue = 0) const;

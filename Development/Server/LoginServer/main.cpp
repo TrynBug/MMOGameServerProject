@@ -15,14 +15,15 @@ BOOL WINAPI consoleCtrlHandler(DWORD ctrlType)
     return FALSE;
 }
 
-int main()
+int main(int argc, char* argv[])
 {
     // 콘솔 출력/입력 코드페이지를 UTF-8 로
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
 
     serverbase::ConfigParser configParser;
-    configParser.Load("LoginServer.ini");
+    if (!configParser.Load(argc, argv, "LoginServer.ini"))
+        return -1;
 
     serverbase::ServerBaseConfig config;
     config.serverType = ServerType::Login;

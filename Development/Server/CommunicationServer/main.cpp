@@ -15,13 +15,14 @@ BOOL WINAPI consoleCtrlHandler(DWORD ctrlType)
     return FALSE;
 }
 
-int main()
+int main(int argc, char* argv[])
 {
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
 
     serverbase::ConfigParser configParser;
-    configParser.Load("CommunicationServer.ini");
+    if (!configParser.Load(argc, argv, "CommunicationServer.ini"))
+        return -1;
 
     serverbase::ServerBaseConfig config;
     config.serverType = ServerType::Communication;
